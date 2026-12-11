@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim AS zig-download
 
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.0
 ARG ZIG_MINISIG_PK=RWSGOq2NVecA2UPNdBUZykf1CCb147pkmdtYxgb3Ti+JO/wCYvhbAb/U
 
 RUN apt-get update \
@@ -32,7 +32,8 @@ ENV PATH=/opt/zig:${PATH}
 
 WORKDIR /opt/ggufy
 COPY . /opt/ggufy
-RUN zig build --release=fast
+# Only the CLI ships in this image; the GUI would pull in SDL3 for nothing.
+RUN zig build cli --release=fast
 
 FROM debian:bookworm-slim AS runtime
 

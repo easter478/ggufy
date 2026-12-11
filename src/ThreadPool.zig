@@ -21,7 +21,8 @@ pub const ThreadPool = struct {
         allocator: std.mem.Allocator,
         n_jobs: usize,
     }) !void {
-        pool.threads = .{ .len = @min(opts.n_jobs, max_concurrent) };
+        // Zero jobs would leave callers dividing work among no threads.
+        pool.threads = .{ .len = std.math.clamp(opts.n_jobs, 1, max_concurrent) };
     }
 
     pub fn deinit(pool: *ThreadPool) void {

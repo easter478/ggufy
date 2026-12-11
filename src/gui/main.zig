@@ -945,10 +945,14 @@ fn showInputFile() void {
                     const thr_label = std.mem.print(&thr_label_buf, "{d}", .{state.target_threads}) catch "?";
                     dvui.labelNoFmt(@src(), thr_label, .{}, .{ .gravity_y = 0.5, .min_size_content = .{ .w = 28 } });
 
-                    var thr_frac: f32 = (@as(f32, @floatFromInt(state.target_threads)) - 1.0) / (cpu_f - 1.0);
-                    if (dvui.slider(@src(), .{ .fraction = &thr_frac }, .{ .expand = .horizontal, .gravity_y = 0.5 })) {
-                        const raw = @as(usize, @intFromFloat(@round(thr_frac * (cpu_f - 1.0))));
-                        state.target_threads = std.math.clamp(raw + 1, 1, state.cpu_count);
+                    // With one core there is nothing to choose, and the slider's
+                    // fraction would be 0/0: NaN, which @intFromFloat cannot take.
+                    if (state.cpu_count > 1) {
+                        var thr_frac: f32 = (@as(f32, @floatFromInt(state.target_threads)) - 1.0) / (cpu_f - 1.0);
+                        if (dvui.slider(@src(), .{ .fraction = &thr_frac }, .{ .expand = .horizontal, .gravity_y = 0.5 })) {
+                            const raw = @as(usize, @intFromFloat(@round(thr_frac * (cpu_f - 1.0))));
+                            state.target_threads = std.math.clamp(raw + 1, 1, state.cpu_count);
+                        }
                     }
                 }
             }
