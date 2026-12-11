@@ -263,6 +263,16 @@ pub fn main(init: std.process.Init) !void {
     const template_path = res.args.template;
     const output_dir = res.args.@"output-dir";
     const output_name = res.args.@"output-name";
+    // Zero threads used to crash the writer; an out-of-range aggressiveness was
+    // silently clamped. Both are refused here, naming the accepted range.
+    if (res.args.threads) |n| if (n == 0) {
+        std.log.err("--threads must be at least 1 (omit it to use every core).", .{});
+        std.process.exit(1);
+    };
+    if (res.args.aggressiveness) |a| if (a < 1 or a > 100) {
+        std.log.err("--aggressiveness must be between 1 and 100, not {d}.", .{a});
+        std.process.exit(1);
+    };
     const threads = res.args.threads orelse @max(1, try std.Thread.getCpuCount());
     const skip_sensitivity = res.args.@"skip-sensitivity" != 0;
     const quantization_aggressiveness: f32 = @floatFromInt(res.args.aggressiveness orelse 50);
@@ -326,7 +336,13 @@ pub fn main(init: std.process.Init) !void {
     file.close(io);
     switch (file_type) {
         .safetensors => {
-            var f = try st.init(path, io, allocator, arena_alloc, false, false);
+            var f = st.init(path, io, allocator, arena_alloc, false, false) catch |err| {
+                if (err == error.CorruptSafetensors) {
+                    std.log.err("{s} is not a readable safetensors file: its header is missing, truncated or malformed.", .{path});
+                    std.process.exit(1);
+                }
+                return err;
+            };
             defer f.deinit();
 
             switch (command) {
@@ -400,7 +416,13 @@ pub fn main(init: std.process.Init) !void {
             }
         },
         .gguf => {
-            var f = try gguf.init(path, io, allocator, arena_alloc, false);
+            var f = gguf.init(path, io, allocator, arena_alloc, false) catch |err| switch (err) {
+                error.EndOfStream, error.CorruptGguf, error.InvalidGgmlType => {
+                    std.log.err("{s} is not a readable GGUF file ({s}): it is truncated or malformed.", .{ path, @errorName(err) });
+                    std.process.exit(1);
+                },
+                else => return err,
+            };
             defer f.deinit();
 
             std.log.info("GGUF format version {}", .{f.version});

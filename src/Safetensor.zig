@@ -95,6 +95,8 @@ pub fn init(path: []const u8, io: std.Io, allocator: std.mem.Allocator, arena_al
         } else return error.ModelNotFound;
     }
 
+    // A header refused partway through has already handed its parse to `self`.
+    errdefer self.deinit();
     if (std.mem.endsWith(u8, entry_path, "index.json")) {
         try self.loadSharded(entry_path);
     } else {
@@ -115,28 +117,70 @@ pub fn getSourceMetadata(self: Safetensors) ?std.json.ObjectMap {
     return self.metadata;
 }
 
+/// The safetensors reference implementation refuses a header over 100 MB. A
+/// larger length is a corrupt file, or not a safetensors file at all (its first
+/// eight bytes read as a length), and reading it would try to allocate that much.
+const max_header_len: u64 = 100 * 1024 * 1024;
+
+/// A safetensors header, checked: its JSON root is an object, it fits inside the
+/// file, and `__metadata__`, where present, is an object.
+const Header = struct {
+    json: std.json.Parsed(std.json.Value),
+    /// File offset of the data section: the length prefix plus the header.
+    data_begin: u64,
+    /// Bytes after the header, which every tensor's data_offsets must fit inside.
+    data_len: u64,
+};
+
+/// Reads and checks the header of the safetensors file at `path`. A file that is
+/// too short, claims a header longer than itself or than `max_header_len`, or
+/// whose header is not a JSON object returns `error.CorruptSafetensors` instead
+/// of a panic or an out-of-memory error.
+fn readHeader(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Header {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+    const file_size = (try file.stat(io)).size;
+    if (file_size < 8) return error.CorruptSafetensors;
+
+    var len_bytes: [8]u8 = undefined;
+    if (try file.readPositionalAll(io, &len_bytes, 0) != 8) return error.CorruptSafetensors;
+    const header_len = std.mem.readInt(u64, &len_bytes, .little);
+    if (header_len == 0 or header_len > max_header_len or header_len > file_size - 8)
+        return error.CorruptSafetensors;
+
+    const header_bytes = try allocator.alloc(u8, @intCast(header_len));
+    // Safe to free once parsed: a parsed std.json.Value owns copies of its strings.
+    defer allocator.free(header_bytes);
+    if (try file.readPositionalAll(io, header_bytes, 8) != header_len) return error.CorruptSafetensors;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, header_bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.CorruptSafetensors,
+    };
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.CorruptSafetensors;
+    if (parsed.value.object.get("__metadata__")) |m| if (m != .object) return error.CorruptSafetensors;
+
+    return .{ .json = parsed, .data_begin = 8 + header_len, .data_len = file_size - 8 - header_len };
+}
+
+/// A JSON integer that is a valid size or offset, or null.
+fn jsonU64(v: std.json.Value) ?u64 {
+    return switch (v) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        else => null,
+    };
+}
+
 fn loadSingle(self: *Safetensors, path: []const u8) !void {
-    const file = try std.Io.Dir.cwd().openFile(self.io, path, .{ .mode = .read_only });
-    defer file.close(self.io);
-    var read_buffer: [1024]u8 = undefined;
-    var reader = file.reader(self.io, &read_buffer);
+    const header = try readHeader(self.io, self.allocator, path);
+    self.json_data = header.json;
+    self.current_data_begin = header.data_begin;
 
-    const len = try reader.interface.readAllocAll(self.allocator, 8);
-    defer self.allocator.free(len);
-    const header_len = std.mem.readInt(u64, len[0..8], .little);
-    self.current_data_begin = header_len + 8;
+    const root = header.json.value.object;
+    if (root.get("__metadata__")) |m| self.metadata = m.object;
 
-    const header_bytes = try reader.interface.readAllocAll(self.allocator, header_len);
-
-    self.json_data = try std.json.parseFromSlice(std.json.Value, self.allocator, header_bytes, .{});
-    self.allocator.free(header_bytes); // Safe because parseFromSlice copies strings by default
-
-    const root = self.json_data.?.value.object;
-    if (root.get("__metadata__")) |m| {
-        self.metadata = m.object;
-    }
-
-    try self.extractTensorsFromObject(root, path);
+    try self.extractTensorsFromObject(root, path, header.data_len);
 }
 
 fn loadSharded(self: *Safetensors, index_path: []const u8) !void {
@@ -150,7 +194,10 @@ fn loadSharded(self: *Safetensors, index_path: []const u8) !void {
     const content = try index_reader.interface.allocRemaining(self.allocator, .unlimited);
     defer self.allocator.free(content);
 
-    const index_json = try std.json.parseFromSlice(std.json.Value, self.allocator, content, .{});
+    const index_json = std.json.parseFromSlice(std.json.Value, self.allocator, content, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.CorruptSafetensors,
+    };
     defer index_json.deinit();
 
     // We need to store *some* metadata, ideally from the first shard found or config?
@@ -163,10 +210,17 @@ fn loadSharded(self: *Safetensors, index_path: []const u8) !void {
         filenames.deinit(self.allocator);
     }
 
-    if (index_json.value.object.get("weight_map")) |weight_map| {
+    if (index_json.value != .object) return error.CorruptSafetensors;
+    const weight_map = index_json.value.object.get("weight_map") orelse return error.CorruptSafetensors;
+    if (weight_map != .object) return error.CorruptSafetensors;
+    {
         var it = weight_map.object.iterator();
         while (it.next()) |entry| {
+            if (entry.value_ptr.* != .string) return error.CorruptSafetensors;
             const fname = entry.value_ptr.string;
+            // A shard is a file beside the index; a path out of that folder is not.
+            if (fname.len == 0 or std.Io.Dir.path.isAbsolute(fname) or std.mem.indexOf(u8, fname, "..") != null)
+                return error.CorruptSafetensors;
             var exists = false;
             for (filenames.items) |e| {
                 if (std.mem.eql(u8, e, fname)) {
@@ -180,25 +234,17 @@ fn loadSharded(self: *Safetensors, index_path: []const u8) !void {
         }
     }
 
+    if (filenames.items.len == 0) return error.CorruptSafetensors;
+
     var first = true;
     for (filenames.items) |fname| {
         const paths = [_][]const u8{ dir, fname };
         const full_path = try std.Io.Dir.path.join(self.allocator, &paths);
         defer self.allocator.free(full_path);
 
-        const shard_file = try std.Io.Dir.cwd().openFile(self.io, full_path, .{});
-        defer shard_file.close(self.io);
-        var read_buffer: [1024]u8 = undefined;
-        var reader = shard_file.reader(self.io, &read_buffer);
-
-        const len = try reader.interface.readAllocAll(self.allocator, 8);
-        defer self.allocator.free(len);
-        const header_len = std.mem.readInt(u64, len[0..8], .little);
-        self.current_data_begin = header_len + 8;
-        const header_bytes = try reader.interface.readAllocAll(self.allocator, header_len);
-
-        const shard_json = try std.json.parseFromSlice(std.json.Value, self.allocator, header_bytes, .{});
-        self.allocator.free(header_bytes);
+        const header = try readHeader(self.io, self.allocator, full_path);
+        const shard_json = header.json;
+        self.current_data_begin = header.data_begin;
 
         // Each shard's tensors come from that shard's own header. Reading the
         // first shard's header for every one of them silently produces a file
@@ -221,39 +267,48 @@ fn loadSharded(self: *Safetensors, index_path: []const u8) !void {
             borrowed = shard_json;
         }
 
-        try self.extractTensorsFromObject(shard_json.value.object, full_path);
+        try self.extractTensorsFromObject(shard_json.value.object, full_path, header.data_len);
     }
 }
 
-fn extractTensorsFromObject(self: *Safetensors, root: std.json.ObjectMap, source_path: []const u8) !void {
+/// Adds every tensor in a parsed header to `self.tensors`. An entry that is not
+/// an object with a known dtype, a shape of non-negative integers and two
+/// data_offsets that fit inside the `data_len` bytes after the header returns
+/// `error.CorruptSafetensors`.
+fn extractTensorsFromObject(self: *Safetensors, root: std.json.ObjectMap, source_path: []const u8, data_len: u64) !void {
+    const kept_path = try self.arena_alloc.dupe(u8, source_path);
     var it = root.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) continue;
-
-        const name = try self.arena_alloc.dupe(u8, entry.key_ptr.*);
-
+        if (entry.value_ptr.* != .object) return error.CorruptSafetensors;
         const obj = entry.value_ptr.object;
-        const dtype_str = obj.get("dtype").?.string;
-        const dtype = try DType.fromString(dtype_str);
 
-        const shape = obj.get("shape").?.array;
-        var dims = try self.arena_alloc.alloc(usize, shape.items.len);
-        errdefer self.arena_alloc.free(dims);
+        const dtype_val = obj.get("dtype") orelse return error.CorruptSafetensors;
+        if (dtype_val != .string) return error.CorruptSafetensors;
+        const dtype = try DType.fromString(dtype_val.string);
+
+        const shape_val = obj.get("shape") orelse return error.CorruptSafetensors;
+        if (shape_val != .array) return error.CorruptSafetensors;
+        const shape = shape_val.array;
+        const dims = try self.arena_alloc.alloc(usize, shape.items.len);
         for (shape.items, 0..) |item, i| {
-            dims[i] = @intCast(item.integer);
+            const d = jsonU64(item) orelse return error.CorruptSafetensors;
+            dims[i] = std.math.cast(usize, d) orelse return error.CorruptSafetensors;
         }
 
-        const offsets = obj.get("data_offsets").?.array;
-        const start = @as(u64, @intCast(offsets.items[0].integer));
-        const end = @as(u64, @intCast(offsets.items[1].integer));
+        const offsets_val = obj.get("data_offsets") orelse return error.CorruptSafetensors;
+        if (offsets_val != .array or offsets_val.array.items.len != 2) return error.CorruptSafetensors;
+        const start = jsonU64(offsets_val.array.items[0]) orelse return error.CorruptSafetensors;
+        const end = jsonU64(offsets_val.array.items[1]) orelse return error.CorruptSafetensors;
+        if (end < start or end > data_len) return error.CorruptSafetensors;
 
         try self.tensors.append(self.arena_alloc, .{
-            .name = name,
+            .name = try self.arena_alloc.dupe(u8, entry.key_ptr.*),
             .type = @tagName(dtype),
             .dims = dims,
             .size = end - start,
             .offset = start,
-            .source_path = try self.arena_alloc.dupe(u8, source_path),
+            .source_path = kept_path,
         });
     }
 }
@@ -725,18 +780,7 @@ pub fn getTensors(self: Safetensors) !std.ArrayList(types.Tensor) {
 }
 
 pub fn parseHeader(self: Safetensors) !std.json.Parsed(std.json.Value) {
-    const file = try std.Io.Dir.cwd().openFile(self.io, self.path, .{ .mode = .read_only });
-    defer file.close(self.io);
-    var read_buf: [1024]u8 = undefined;
-    var reader = file.reader(self.io, &read_buf);
-
-    const len = try reader.interface.readAllocAll(self.arena_alloc, 8);
-    defer self.arena_alloc.free(len);
-    const header_len = std.mem.readInt(u64, len[0..8], .little);
-
-    const data = try reader.interface.readAllocAll(self.arena_alloc, header_len);
-
-    return std.json.parseFromSlice(std.json.Value, self.arena_alloc, data, .{});
+    return (try readHeader(self.io, self.arena_alloc, self.path)).json;
 }
 
 pub fn writeTensorData(self: Safetensors, t: types.Tensor, source_dtype: types.DataType, source_data: []const u8, writer: *std.Io.Writer, pool: *thread_pool_mod.ThreadPool) !void {
@@ -1215,4 +1259,65 @@ test "buildHeaderObject refuses a block-quantized tensor" {
         .{ .name = "blocks.0.attn.qkv.weight", .type = "q4_k", .dims = &dims, .size = 36864, .offset = 0 },
     };
     try testing.expectError(error.NoSafetensorsEquivalent, buildHeaderObject(a, null, &tensors));
+}
+
+test "a malformed safetensors header is refused, not a panic or an allocation of its claimed length" {
+    const gpa = testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+
+    const Case = struct { name: []const u8, header: []const u8, data_len: usize = 0 };
+    const cases = [_]Case{
+        .{ .name = "array_root", .header = "[1,2,3]" },
+        .{ .name = "not_json", .header = "{\"a\": " },
+        .{ .name = "metadata_not_object", .header = "{\"__metadata__\": 5}" },
+        .{ .name = "tensor_not_object", .header = "{\"a\": 5}" },
+        .{ .name = "no_dtype", .header = "{\"a\": {\"shape\":[2],\"data_offsets\":[0,8]}}", .data_len = 8 },
+        .{ .name = "negative_dim", .header = "{\"a\": {\"dtype\":\"F32\",\"shape\":[-2],\"data_offsets\":[0,8]}}", .data_len = 8 },
+        .{ .name = "one_offset", .header = "{\"a\": {\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0]}}", .data_len = 8 },
+        .{ .name = "offsets_backwards", .header = "{\"a\": {\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,0]}}", .data_len = 8 },
+        .{ .name = "past_end_of_file", .header = "{\"a\": {\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,800]}}", .data_len = 8 },
+    };
+    for (cases) |c| {
+        var bytes: std.ArrayList(u8) = .empty;
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, c.header.len, .little);
+        try bytes.appendSlice(a, &len);
+        try bytes.appendSlice(a, c.header);
+        try bytes.appendNTimes(a, 0, c.data_len);
+        const name = try a.print("{s}.safetensors", .{c.name});
+        try t.dir.writeFile(io, .{ .sub_path = name, .data = bytes.items });
+        const path = try a.print(".zig-cache/tmp/{s}/{s}", .{ t.sub_path, name });
+        testing.expectError(error.CorruptSafetensors, init(path, io, gpa, a, false, false)) catch |err| {
+            std.debug.print("case {s}\n", .{c.name});
+            return err;
+        };
+    }
+
+    // Too short to hold the length prefix, and a length prefix far past the end
+    // of the file (what a JSON or text file's first eight bytes read as).
+    try t.dir.writeFile(io, .{ .sub_path = "short.safetensors", .data = "abc" });
+    try testing.expectError(error.CorruptSafetensors, init(try a.print(".zig-cache/tmp/{s}/short.safetensors", .{t.sub_path}), io, gpa, a, false, false));
+    try t.dir.writeFile(io, .{ .sub_path = "text.safetensors", .data = "{\n  \"architectures\": [\"x\"]\n}" });
+    try testing.expectError(error.CorruptSafetensors, init(try a.print(".zig-cache/tmp/{s}/text.safetensors", .{t.sub_path}), io, gpa, a, false, false));
+
+    // A shard index may only name files beside it.
+    try t.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\": {\"a\": \"../outside.safetensors\"}}" });
+    try testing.expectError(error.CorruptSafetensors, init(try a.print(".zig-cache/tmp/{s}/model.safetensors.index.json", .{t.sub_path}), io, gpa, a, false, false));
+
+    // A well-formed file still loads, with its tensor where the header says.
+    const good = "{\"a\": {\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";
+    var good_bytes: [8 + good.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, good_bytes[0..8], good.len, .little);
+    @memcpy(good_bytes[8 .. 8 + good.len], good);
+    try t.dir.writeFile(io, .{ .sub_path = "good.safetensors", .data = &good_bytes });
+    var f = try init(try a.print(".zig-cache/tmp/{s}/good.safetensors", .{t.sub_path}), io, gpa, a, false, false);
+    defer f.deinit();
+    try testing.expectEqual(@as(usize, 1), f.tensors.items.len);
+    try testing.expectEqual(@as(u64, 8), f.tensors.items[0].size);
+    try testing.expectEqual(@as(u64, 8 + good.len), f.current_data_begin);
 }
