@@ -8,3 +8,5 @@ test-models
 venv
 input/
 output/
+# Local hand-over notes (not public)
+NOTES.md

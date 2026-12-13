@@ -1540,6 +1540,7 @@ fn filterAndStripTensors(
         }
     }
 
+    var filtered_out: usize = 0;
     for (f.tensors.items) |t| {
         if (has_model_prefix) {
             if (std.mem.startsWith(u8, t.name, "model.")) {
@@ -1547,13 +1548,18 @@ fn filterAndStripTensors(
                     try model_tensors.append(arena_alloc, try t.dupe(arena_alloc));
                 }
             } else {
-                std.log.info("Filtering out tensor: {s}", .{t.name});
+                std.log.debug("Filtering out tensor: {s}", .{t.name});
+                filtered_out += 1;
             }
         } else {
             if (keepTensor(arch, t.name, output_filetype)) {
                 try model_tensors.append(arena_alloc, try t.dupe(arena_alloc));
             }
         }
+    }
+
+    if (filtered_out > 0) {
+        std.log.info("Left out {d} tensors that are not part of the main model (text encoder, VAE, ...); --verbose lists them.", .{filtered_out});
     }
 
     // Strip "model.diffusion_model." etc. from names.
@@ -1883,6 +1889,31 @@ fn assignQuantTypes(
         }
         std.log.debug("{s}: Calculated size {} for type {s} with num elements {} with dims [{s}]", .{ t.name, t.size, t.type, num_elements, dims_buf.items });
     }
+    logTypeMix(model_tensors.items, arena_alloc);
+}
+
+/// One line saying how many tensors get each output type, in place of the
+/// per-tensor decisions (shown with --verbose): "Output types: 278 q4_k, 12 q5_k, 396 f32".
+fn logTypeMix(tensors: []const types.Tensor, arena_alloc: std.mem.Allocator) void {
+    const Count = struct { name: []const u8, n: usize };
+    var counts: std.ArrayList(Count) = .empty;
+    outer: for (tensors) |t| {
+        for (counts.items) |*c| if (std.ascii.eqlIgnoreCase(c.name, t.type)) {
+            c.n += 1;
+            continue :outer;
+        };
+        counts.append(arena_alloc, .{ .name = t.type, .n = 1 }) catch return;
+    }
+    std.mem.sort(Count, counts.items, {}, struct {
+        fn lessThan(_: void, a: Count, b: Count) bool {
+            return a.n > b.n;
+        }
+    }.lessThan);
+    var line: std.ArrayList(u8) = .empty;
+    for (counts.items, 0..) |c, i| {
+        line.print(arena_alloc, "{s}{d} {s}", .{ if (i == 0) "" else ", ", c.n, c.name }) catch return;
+    }
+    if (line.items.len > 0) std.log.info("Output types: {s}", .{line.items});
 }
 
 /// Assign every tensor's final on-disk `offset` (and, for ComfyUI cluster dest types on
@@ -1978,7 +2009,7 @@ fn assignTensorType(
 ) !void {
     // Architecture-specific overrides first.
     if (arch.shouldUpcast(t.name) and opts.filetype == .gguf) {
-        std.log.info("Forcing layer {s} to f32 for compatability", .{t.name});
+        std.log.debug("Forcing layer {s} to f32 for compatibility", .{t.name});
         const ggml_type = gguf.GgmlType.f32;
         t.type = @tagName(ggml_type);
         t.size = ggml_type.calcSizeInBytes(num_elements);
@@ -2277,7 +2308,7 @@ fn applySensitivityQuantization(
         const final_type_str = @tagName(quant_level);
         const final_ggml_type = try gguf.GgmlType.fromString(final_type_str);
 
-        std.log.info("Layer {s}: sensitivity={d:.1}, hardness={d}, {s} -> {s}", .{ t.name, sens, aggressiveness, @tagName(dtype), final_type_str });
+        std.log.debug("Layer {s}: sensitivity={d:.1}, hardness={d}, {s} -> {s}", .{ t.name, sens, aggressiveness, @tagName(dtype), final_type_str });
 
         t.type = final_type_str;
         t.size = final_ggml_type.calcSizeInBytes(num_elements);
@@ -2365,7 +2396,7 @@ fn applyShapeFix(
         new_dims[1] = 256;
         t.dims = new_dims;
 
-        std.log.info("Applied shape fix to {s}: new shape {{ {}, {} }}", .{ t.name, new_dims[0], new_dims[1] });
+        std.log.debug("Applied shape fix to {s}: new shape {{ {}, {} }}", .{ t.name, new_dims[0], new_dims[1] });
     }
 }
 

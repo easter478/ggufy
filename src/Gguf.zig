@@ -518,7 +518,7 @@ pub fn saveWithSTData(self: Gguf, source: anytype, threads: usize, callbacks: cb
                     try patch.apply(patch.ctx, self.allocator, t.name, t.dims, "F32", std.mem.sliceAsBytes(f32_buf));
                 }
             }
-            std.log.info("Writing tensor data for tensor {}/{} {s} - cluster to {s}, {} elements", .{
+            std.log.debug("Writing tensor data for tensor {}/{} {s} - cluster to {s}, {} elements", .{
                 count, total_tensors, t.name, t.type, elements,
             });
             // Through writeTensorData, not a bare convert, so an imatrix reaches
@@ -538,7 +538,7 @@ pub fn saveWithSTData(self: Gguf, source: anytype, threads: usize, callbacks: cb
             for (source.tensors.items, 0..) |source_tensor, si| {
                 if (pick == si) {
                     matched = true;
-                    std.log.info("Writing tensor data for tensor {}/{} {s} - {s} to {s}, {} elements", .{
+                    std.log.debug("Writing tensor data for tensor {}/{} {s} - {s} to {s}, {} elements", .{
                         count,
                         total_tensors,
                         t.name,
