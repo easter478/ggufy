@@ -21,6 +21,191 @@ const Command = enum {
     version,
 };
 
+// ---------------------------------------------------------------------------
+// Logging: per-tensor and planning chatter is logged at debug level and shown
+// only with --verbose. A plain run shows a progress bar instead of one line per
+// tensor (a large model used to print thousands of lines).
+// ---------------------------------------------------------------------------
+
+var verbose: bool = false;
+
+pub const std_options: std.Options = .{
+    // Compile every level in; `cliLog` filters at run time on --verbose.
+    .log_level = .debug,
+    .logFn = cliLog,
+};
+
+fn cliLog(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    if (level == .debug and !verbose) return;
+    std.log.defaultLog(level, scope, format, args);
+}
+
+// ---------------------------------------------------------------------------
+// Conversion progress
+// ---------------------------------------------------------------------------
+
+const CliProgress = struct {
+    node: std.Progress.Node,
+    /// stderr is a terminal: std.Progress draws a live bar there. Otherwise
+    /// (a pipe, a log file, Docker without -t) a line every 10% says it is alive.
+    tty: bool,
+    last_done: u32 = 0,
+    last_tenth: u32 = 0,
+};
+
+fn onProgress(
+    ctx: ?*anyopaque,
+    done: u32,
+    total: u32,
+    name: []const u8,
+    src_type: []const u8,
+    dst_type: []const u8,
+    n_elements: u64,
+) void {
+    _ = name;
+    _ = src_type;
+    _ = dst_type;
+    _ = n_elements;
+    const p: *CliProgress = @ptrCast(@alignCast(ctx.?));
+    // A second output (the mmproj of a vision model) counts from 1 again.
+    if (done < p.last_done) p.last_tenth = 0;
+    p.last_done = done;
+    p.node.setEstimatedTotalItems(total);
+    p.node.setCompletedItems(done);
+    if (p.tty or verbose or total == 0) return;
+    const tenth = done * 10 / total;
+    if (tenth > p.last_tenth) {
+        p.last_tenth = tenth;
+        std.log.info("{d}% written ({d}/{d} tensors)", .{ tenth * 10, done, total });
+    }
+}
+
+/// Convert with a progress bar, explaining the refusals convert() leaves to us.
+fn runConvert(
+    f: anytype,
+    opts: conv.ConvertOptions,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    arena_alloc: std.mem.Allocator,
+) !void {
+    const tty = std.Io.File.stderr().isTty(io) catch false;
+    var prog = CliProgress{
+        .node = std.Progress.start(io, .{
+            .root_name = "Writing tensors",
+            .disable_printing = verbose or !tty,
+        }),
+        .tty = tty,
+    };
+    defer prog.node.end();
+    var with_progress = opts;
+    with_progress.callbacks = .{ .progress_fn = onProgress, .progress_ctx = &prog };
+    conv.convert(f, with_progress, allocator, arena_alloc) catch |err| {
+        if (err == error.UnknownArchitecture) {
+            std.log.err("Architecture not recognized. Pass --allow-unknown-arch (-u) to convert anyway. Results may be suboptimal.", .{});
+        }
+        exitIfExplained(err);
+        return err;
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing: named choices with a "did you mean" instead of clap's bare
+// NameNotPartOfEnum.
+// ---------------------------------------------------------------------------
+
+const command_names = [_][]const u8{ "header", "tree", "metadata", "convert", "template", "names", "sensitivities", "version" };
+const gguf_types = [_][]const u8{ "f32", "f16", "bf16", "q8_0", "q6_k", "q5_k", "q5_1", "q5_0", "q4_k", "q4_1", "q4_0", "q3_k", "q2_k", "iq4_xs", "iq4_nl", "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s" };
+const safetensors_types = [_][]const u8{ "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2", "SCALED_F8_E4M3", "F4_E2M1", "MXFP4", "MXFP8_E4M3", "NVFP4", "INT8", "INT8_CONVROT", "INT4_CONVROT", "INT4_CONVROT_SR", "ASYM_W4A8_INT8", "ASYM_W4A8_INT8_ZP", "W6A8_INT8" };
+const datatype_names = gguf_types ++ safetensors_types;
+const filetype_names = [_][]const u8{ "gguf", "safetensors" };
+const target_names = [_][]const u8{ "comfyui", "sdcpp", "llamacpp", "transformers", "tensorpencil", "custom" };
+const attention_names = [_][]const u8{ "keep", "int8", "default" };
+
+fn joinComptime(comptime items: []const []const u8, comptime sep: []const u8) []const u8 {
+    comptime {
+        var s: []const u8 = "";
+        for (items, 0..) |item, i| s = s ++ (if (i == 0) "" else sep) ++ item;
+        return s;
+    }
+}
+
+/// Case-insensitive Levenshtein distance; long inputs count as far away.
+fn editDistance(a: []const u8, b: []const u8) usize {
+    const max = 63;
+    if (a.len > max or b.len > max) return std.math.maxInt(usize);
+    var prev: [max + 1]usize = undefined;
+    var cur: [max + 1]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 0..) |ca, i| {
+        cur[0] = i + 1;
+        for (b, 0..) |cb, j| {
+            const cost: usize = if (std.ascii.toLower(ca) == std.ascii.toLower(cb)) 0 else 1;
+            cur[j + 1] = @min(@min(prev[j + 1] + 1, cur[j] + 1), prev[j] + cost);
+        }
+        @memcpy(prev[0 .. b.len + 1], cur[0 .. b.len + 1]);
+    }
+    return prev[b.len];
+}
+
+/// The closest of `names` to `input`, if it is near enough to be a typo
+/// (fp16 → f16, q4_k_m → q4_k, conver → convert).
+fn closestName(input: []const u8, names: []const []const u8) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    var best_d: usize = 3;
+    for (names) |name| {
+        const d = editDistance(input, name);
+        if (d < best_d) {
+            best_d = d;
+            best = name;
+        }
+    }
+    return best;
+}
+
+/// A clap value parser for enum `E` that ignores case (Q4_K is q4_k; F16/f16
+/// and BF16/bf16 are the same type under two spellings) and, for a name it does
+/// not know, logs the nearest valid one and the full list.
+fn choiceParser(
+    comptime E: type,
+    comptime what: []const u8,
+    comptime shown: []const []const u8,
+) fn ([]const u8) error{UnknownChoice}!E {
+    return struct {
+        fn parse(in: []const u8) error{UnknownChoice}!E {
+            if (std.meta.stringToEnum(E, in)) |v| return v;
+            inline for (@typeInfo(E).@"enum".field_names) |field_name| {
+                if (std.ascii.eqlIgnoreCase(field_name, in)) return @field(E, field_name);
+            }
+            if (closestName(in, shown)) |near| {
+                std.log.err("Unknown " ++ what ++ " '{s}'. Did you mean '{s}'?", .{ in, near });
+            } else {
+                std.log.err("Unknown " ++ what ++ " '{s}'.", .{in});
+            }
+            std.log.err("Choose one of: " ++ comptime joinComptime(shown, ", "), .{});
+            return error.UnknownChoice;
+        }
+    }.parse;
+}
+
+/// Where `template` and `sensitivities` write: <dir>/<name>.json, where dir is
+/// --output-dir (else the working directory) and name is --output-name (else
+/// the command's default).
+fn jsonOutPath(
+    arena_alloc: std.mem.Allocator,
+    output_dir: ?[]const u8,
+    output_name: ?[]const u8,
+    default_name: []const u8,
+) ![]const u8 {
+    const file_name = try arena_alloc.print("{s}.json", .{output_name orelse default_name});
+    const dir = output_dir orelse return file_name;
+    return std.Io.Dir.path.join(arena_alloc, &.{ dir, file_name });
+}
+
 /// Format a byte count into a human-readable string (binary units) in `buf`.
 fn formatBytes(bytes: u64, buf: []u8) []const u8 {
     const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
@@ -156,7 +341,7 @@ pub fn main(init: std.process.Init) !void {
 
     const params = comptime clap.parseParamsComptime(
         \\-h, --help                     Display this help and exit.
-        \\-d, --datatype <DATATYPE>      When converting, the target datatype (default fp16).
+        \\-d, --datatype <DATATYPE>      When converting, the target datatype (default f16). Case does not matter; the list is at the end of --help.
         \\-T, --target <TARGET>          The program the output is for: comfyui, sdcpp, llamacpp, transformers, tensorpencil, or custom. Picks the file type (from -d) and tensor naming that program reads, and refuses output it cannot load. Default: comfyui for a diffusion model, llamacpp for an LLM, transformers for an image tokenizer; -f or -H without -T means custom. tensorpencil covers the Nemotron-Labs-Image models only.
         \\-f, --filetype <FILETYPE>      When converting, the target filetype: gguf (default), safetensors. Without -T, implies --target custom. GGUF from an HF checkpoint with a vision tower also writes the tower as mmproj-<output name>.gguf, as llama.cpp's converter would.
         \\-t, --template <FILENAME>      When converting, a ggufy JSON template, or a llama-quantize --tensor-type-file whose pattern=type rules override -d and sensitivities for the tensors they match.
@@ -179,16 +364,17 @@ pub fn main(init: std.process.Init) !void {
         \\-R, --stochastic-rounding <SEED> Seed for INT4_CONVROT_SR stochastic rounding. Omit for the built-in default seed; pass 0 to disable (deterministic, for comparison). Ignored by other types.
         \\-c, --calculate-size           With convert: compute and print the exact final output size without writing any file.
         \\-S, --shapes                   With names: emit {"name":…,"shape":[…]} objects instead of bare names, for architectures detected by shape.
-        \\<COMMAND>    Specify a command: header, tree, metadata, convert, template, version
+        \\-v, --verbose                  Log every tensor as it is planned and written, instead of showing a progress bar.
+        \\<COMMAND>    Specify a command: header, tree, metadata, convert, template, names, sensitivities, version
         \\<FILENAME>   The file to use for input (not required for the version command)
     );
 
     const parsers = comptime .{
-        .DATATYPE = clap.parsers.enumeration(types.DataType),
-        .FILETYPE = clap.parsers.enumeration(types.FileType),
-        .TARGET = clap.parsers.enumeration(Target.Target),
-        .ATTENTION = clap.parsers.enumeration(conv.AttentionMode),
-        .COMMAND = clap.parsers.enumeration(Command),
+        .DATATYPE = choiceParser(types.DataType, "datatype", &datatype_names),
+        .FILETYPE = choiceParser(types.FileType, "filetype", &filetype_names),
+        .TARGET = choiceParser(Target.Target, "target", &target_names),
+        .ATTENTION = choiceParser(conv.AttentionMode, "attention mode", &attention_names),
+        .COMMAND = choiceParser(Command, "command", &command_names),
         .FILENAME = clap.parsers.string,
         .DIR = clap.parsers.string,
         .INT = clap.parsers.int(usize, 10),
@@ -205,11 +391,15 @@ pub fn main(init: std.process.Init) !void {
         .diagnostic = &diag,
         .allocator = allocator,
     }) catch |err| {
-        // Report useful error and exit.
-        try diag.reportToFile(io, std.Io.File.stderr(), err);
-        return err;
+        // choiceParser has already named the bad value and the valid ones.
+        if (err != error.UnknownChoice) {
+            diag.reportToFile(io, std.Io.File.stderr(), err) catch {};
+            std.log.err("Run 'ggufy --help' for the commands and options.", .{});
+        }
+        std.process.exit(1);
     };
     defer res.deinit();
+    verbose = res.args.verbose != 0;
 
     var stderr_buffer: [256]u8 = undefined;
     var err_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
@@ -233,8 +423,18 @@ pub fn main(init: std.process.Init) !void {
         try stdout.print("  sensitivities  Generate a sensitivities JSON template from the specified file\n", .{});
         try stdout.print("  version        Print version information\n\n", .{});
         try stdout.print("Options:\n", .{});
+        try clap.help(stdout, clap.Help, &params, .{});
+        try stdout.print("\nDatatypes (-d):\n", .{});
+        try stdout.print("  GGUF:        " ++ comptime joinComptime(&gguf_types, " ") ++ "\n", .{});
+        try stdout.print("               (iq2_xs, iq2_xxs and iq1_s need --imatrix)\n", .{});
+        try stdout.print("  Safetensors: " ++ comptime joinComptime(&safetensors_types, " ") ++ "\n", .{});
+        try stdout.print("\nExamples:\n", .{});
+        try stdout.print("  ggufy convert model.safetensors -d q4_k\n", .{});
+        try stdout.print("  ggufy convert model.safetensors -d q8_0 -c          (print the output size only)\n", .{});
+        try stdout.print("  ggufy convert model.safetensors -d INT8_CONVROT -f safetensors\n", .{});
+        try stdout.print("  ggufy header model.gguf\n", .{});
         try stdout.flush();
-        return clap.helpToFile(io, std.Io.File.stderr(), clap.Help, &params, .{});
+        return;
     }
 
     const command = res.positionals[0] orelse {
@@ -323,7 +523,14 @@ pub fn main(init: std.process.Init) !void {
         .allow_incompatible = res.args.@"allow-incompatible" != 0,
     };
 
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| {
+        switch (err) {
+            error.FileNotFound => std.log.err("{s}: no such file or folder.", .{path}),
+            error.AccessDenied => std.log.err("{s}: permission denied.", .{path}),
+            else => std.log.err("Cannot open {s}: {s}", .{ path, @errorName(err) }),
+        }
+        std.process.exit(1);
+    };
 
     var read_buffer: [8]u8 = undefined;
     var reader = file.reader(io, &read_buffer);
@@ -337,11 +544,12 @@ pub fn main(init: std.process.Init) !void {
     switch (file_type) {
         .safetensors => {
             var f = st.init(path, io, allocator, arena_alloc, false, false) catch |err| {
-                if (err == error.CorruptSafetensors) {
-                    std.log.err("{s} is not a readable safetensors file: its header is missing, truncated or malformed.", .{path});
-                    std.process.exit(1);
+                switch (err) {
+                    error.CorruptSafetensors => std.log.err("{s} is not a readable safetensors file: its header is missing, truncated or malformed.", .{path}),
+                    error.ModelNotFound => std.log.err("{s} is a folder with no model in it. ggufy looks there for model.safetensors, diffusion_pytorch_model.safetensors, or the .index.json of a sharded one; pass the model file itself otherwise.", .{path}),
+                    else => return err,
                 }
-                return err;
+                std.process.exit(1);
             };
             defer f.deinit();
 
@@ -359,19 +567,10 @@ pub fn main(init: std.process.Init) !void {
                     const opts = resolveTarget(&f, convert_opts, calculate_size, allocator, arena_alloc);
                     if (calculate_size) {
                         try reportPredictedSize(&f, opts, allocator, arena_alloc, stdout);
-                    } else conv.convert(&f, opts, allocator, arena_alloc) catch |err| {
-                        if (err == error.UnknownArchitecture) {
-                            std.log.err("Architecture not recognized. Pass --allow-unknown-arch (-u) to convert anyway. Results may be suboptimal.", .{});
-                        }
-                        exitIfExplained(err);
-                        return err;
-                    };
+                    } else try runConvert(&f, opts, io, allocator, arena_alloc);
                 },
                 .template => {
-                    const out_path = if (output_name) |n|
-                        try arena_alloc.print("{s}.json", .{n})
-                    else
-                        "template.json";
+                    const out_path = try jsonOutPath(arena_alloc, output_dir, output_name, "template");
                     const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
                     defer out_file.close(io);
                     var writer_buffer: [8192]u8 = undefined;
@@ -390,10 +589,7 @@ pub fn main(init: std.process.Init) !void {
                     std.log.info("Template exported to {s}", .{out_path});
                 },
                 .sensitivities => {
-                    const out_path = if (output_name) |n|
-                        try arena_alloc.print("{s}.json", .{n})
-                    else
-                        "sensitivities.json";
+                    const out_path = try jsonOutPath(arena_alloc, output_dir, output_name, "sensitivities");
                     const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
                     defer out_file.close(io);
                     var writer_buffer: [8192]u8 = undefined;
@@ -431,7 +627,8 @@ pub fn main(init: std.process.Init) !void {
                     try f.readGgufTensorHeader();
                 },
                 .tree => {
-                    return error.Unimplemented;
+                    std.log.err("tree works on safetensors files only; use 'ggufy header' to list a GGUF's tensors.", .{});
+                    std.process.exit(1);
                 },
                 .metadata => {
                     try f.readGgufMetadata(stdout);
@@ -440,20 +637,11 @@ pub fn main(init: std.process.Init) !void {
                     const opts = resolveTarget(&f, convert_opts, calculate_size, allocator, arena_alloc);
                     if (calculate_size) {
                         try reportPredictedSize(&f, opts, allocator, arena_alloc, stdout);
-                    } else conv.convert(&f, opts, allocator, arena_alloc) catch |err| {
-                        if (err == error.UnknownArchitecture) {
-                            std.log.err("Architecture not recognized. Pass --allow-unknown-arch (-u) to convert anyway. Results may be suboptimal.", .{});
-                        }
-                        exitIfExplained(err);
-                        return err;
-                    };
+                    } else try runConvert(&f, opts, io, allocator, arena_alloc);
                 },
                 .names => try dumpNames(f.tensors.items, res.args.shapes != 0, allocator, stdout),
                 .template => {
-                    const out_path = if (output_name) |n|
-                        try arena_alloc.print("{s}.json", .{n})
-                    else
-                        "template.json";
+                    const out_path = try jsonOutPath(arena_alloc, output_dir, output_name, "template");
                     const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
                     defer out_file.close(io);
                     var writer_buffer: [8192]u8 = undefined;
@@ -464,10 +652,7 @@ pub fn main(init: std.process.Init) !void {
                     std.log.info("Template exported to {s}", .{out_path});
                 },
                 .sensitivities => {
-                    const out_path = if (output_name) |n|
-                        try arena_alloc.print("{s}.json", .{n})
-                    else
-                        "sensitivities.json";
+                    const out_path = try jsonOutPath(arena_alloc, output_dir, output_name, "sensitivities");
                     const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
                     defer out_file.close(io);
                     var writer_buffer: [8192]u8 = undefined;
@@ -490,7 +675,49 @@ pub fn main(init: std.process.Init) !void {
         },
     }
     try stdout.flush();
-    std.log.info("Total bytes used in arena allocator: {}", .{arena.queryCapacity()});
+    std.log.debug("Total bytes used in arena allocator: {}", .{arena.queryCapacity()});
     const elapsed = start_ts.durationTo(std.Io.Clock.Timestamp.now(io, .awake));
     std.log.info("Completed in {d:.2} seconds.", .{@as(f64, @floatFromInt(elapsed.raw.nanoseconds)) / std.time.ns_per_s});
+}
+
+test "editDistance ignores case and counts edits" {
+    try std.testing.expectEqual(@as(usize, 0), editDistance("Q4_K", "q4_k"));
+    try std.testing.expectEqual(@as(usize, 1), editDistance("fp16", "f16"));
+    try std.testing.expectEqual(@as(usize, 2), editDistance("q4_k_m", "q4_k"));
+    try std.testing.expectEqual(@as(usize, 3), editDistance("", "abc"));
+}
+
+test "closestName suggests near typos only" {
+    try std.testing.expectEqualStrings("convert", closestName("conver", &command_names).?);
+    try std.testing.expectEqualStrings("f16", closestName("fp16", &datatype_names).?);
+    try std.testing.expectEqualStrings("q4_k", closestName("q4_k_m", &datatype_names).?);
+    try std.testing.expectEqualStrings("comfyui", closestName("comfy", &target_names).?);
+    try std.testing.expect(closestName("banana", &command_names) == null);
+}
+
+test "choiceParser takes any case of a known name" {
+    const parse = choiceParser(types.DataType, "datatype", &datatype_names);
+    try std.testing.expectEqual(types.DataType.q4_k, try parse("q4_k"));
+    try std.testing.expectEqual(types.DataType.q4_k, try parse("Q4_K"));
+    try std.testing.expectEqual(types.DataType.INT8_CONVROT, try parse("int8_convrot"));
+    try std.testing.expectEqual(types.DataType.F16, try parse("F16"));
+    try std.testing.expectEqual(types.DataType.f16, try parse("f16"));
+    const cmd = choiceParser(Command, "command", &command_names);
+    try std.testing.expectEqual(Command.convert, try cmd("Convert"));
+}
+
+test "every listed datatype parses" {
+    for (datatype_names) |name| _ = std.meta.stringToEnum(types.DataType, name) orelse return error.TestUnexpectedResult;
+    for (command_names) |name| _ = std.meta.stringToEnum(Command, name) orelse return error.TestUnexpectedResult;
+    for (target_names) |name| _ = std.meta.stringToEnum(Target.Target, name) orelse return error.TestUnexpectedResult;
+    for (attention_names) |name| _ = std.meta.stringToEnum(conv.AttentionMode, name) orelse return error.TestUnexpectedResult;
+}
+
+test "jsonOutPath honours --output-dir and --output-name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("template.json", try jsonOutPath(a, null, null, "template"));
+    try std.testing.expectEqualStrings("mine.json", try jsonOutPath(a, null, "mine", "template"));
+    try std.testing.expectEqualStrings("out/mine.json", try jsonOutPath(a, "out", "mine", "template"));
 }

@@ -222,7 +222,7 @@ ggufy convert --template template.json --datatype q4_k source-model.safetensors
 
 ```
 -h, --help              Display help and exit
--d, --datatype          Target quantization type (default: source datatype) 
+-d, --datatype          Target quantization type (default: f16). Case does not matter (Q4_K = q4_k); `ggufy --help` lists them all
 -f, --filetype          Target file format (default: gguf) Options: gguf, safetensors 
 -t, --template          Use a JSON template for conversion 
 -o, --output-dir        Output directory (default: same as source) 
@@ -236,14 +236,27 @@ ggufy convert --template template.json --datatype q4_k source-model.safetensors
 -u, --allow-unknown-arch       Allow converting files with unrecognized architectures. Results may be suboptimal.
 -U, --allow-upscale            Allow converting from a lower-precision source to a higher-precision target. The extra bits are fill-in; no quality is recovered.
 -A, --arch <NAME>              Set the architecture name written to GGUF metadata (GGUF output only). Does not affect conversion behaviour.
+-v, --verbose                  Log every tensor as it is planned and written, instead of showing a progress bar.
 
 Commands: 
 header        - Display file header information 
 tree          - Display tensor hierarchy 
 metadata      - Display all metadata key-value pairs 
 convert       - Convert model format/quantization 
-template      - Export GGUF structure to JSON template
+template      - Export GGUF structure to JSON template (template.json, or <-n>.json, in -o if given)
 names         - Dump tensor names as a JSON array
-sensitivities - Generate a sensitivities JSON template from the specified file
+sensitivities - Generate a sensitivities JSON template from the specified file (sensitivities.json, or <-n>.json, in -o if given)
 version       - Print version information
+```
+
+### Output while converting
+
+A conversion prints a short summary (what was detected, what was left out, how many tensors get each output type) and then a progress bar while the tensors are written. When the output is not a terminal (a pipe, a log file, Docker without `-t`), a line is printed every 10% instead. Pass `-v` / `--verbose` to see every tensor's decision and write, as older versions did.
+
+A mistyped command, datatype, file type, target or attention mode is answered with the closest valid name and the full list:
+
+```
+$ ggufy convert model.safetensors -d q4_k_m
+error: Unknown datatype 'q4_k_m'. Did you mean 'q4_k'?
+error: Choose one of: f32, f16, bf16, q8_0, q6_k, ...
 ```

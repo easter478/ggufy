@@ -1092,7 +1092,7 @@ pub fn saveWithSTData(self: Safetensors, source: anytype, threads: usize, callba
             if (best_idx) |idx| {
                 const source_tensor = source.tensors.items[idx];
                 matched = true;
-                std.log.info("Writing tensor data for tensor {}/{} {s} - {s} to {s}, {} elements", .{
+                std.log.debug("Writing tensor data for tensor {}/{} {s} - {s} to {s}, {} elements", .{
                     count,
                     total_tensors,
                     t.name,
